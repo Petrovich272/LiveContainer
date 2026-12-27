@@ -1,7 +1,7 @@
 # copy lc
 wget https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify
 chmod +x dylibify
-brew install ldid
+brew install ldid xcbeautify
 
 # move lc to working folder
 mv "$archive_path.xcarchive/Products/Applications" Payload
@@ -39,9 +39,65 @@ mv ./tmp/SideStoreSupport.framework Payload/LiveContainer.app/Frameworks
 /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:3:Key string LCOpenSideStore" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
 /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:3:DefaultValue bool false" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
 
-# download SideStore
+# build patched LiveContainer/SideStore with SideSign PR #14 (-20970) and -29004 retry
+(
+set -eu
 cd tmp
-wget https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa
+git clone --recursive https://github.com/LiveContainer/SideStore.git sidestore-src
+cd sidestore-src
+git checkout 6c257acf15
+git submodule update --init --recursive
+(
+  cd Dependencies/SideSign
+  git fetch origin pull/14/head
+  git checkout 8f2154754f7b8f3d86ece34a1afb14be4ca63c62
+)
+python3 - <<'PY'
+def cambiar(ruta, viejo, nuevo):
+    texto = open(ruta).read()
+    assert texto.count(viejo) == 1, f"Not found in {ruta}: {viejo!r}"
+    open(ruta, "w").write(texto.replace(viejo, nuevo))
+
+cambiar(
+    "SideStore/Core/Anisette/AnisetteConfigManager.swift",
+    "    private nonisolated var configFileURL: URL {\n",
+    "    public nonisolated func resetIdentity() {\n"
+    "        anisetteAdiBlob = nil\n"
+    "        anisetteIdentifier = nil\n"
+    "        SideSign.AnisetteDataManager.shared.clearCache()\n"
+    "    }\n\n"
+    "    private nonisolated var configFileURL: URL {\n",
+)
+op = "SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift"
+cambiar(
+    op,
+    "try await self.signIn(appleID: appleID, password: password)\n",
+    "try await self.signInWithRetry(appleID: appleID, password: password)\n",
+)
+cambiar(
+    op,
+    "    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {\n",
+    '    private func signInWithRetry(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {\n'
+    '        for attempt in 1..<6 {\n'
+    '            do {\n'
+    '                return try await self.signIn(appleID: appleID, password: password)\n'
+    '            } catch ALTServerError.underlyingError(code: -29004, message: _) {\n'
+    '                if self.isCancelled { throw OperationError.cancelled }\n'
+    '                self.debugLog("[SignInOperation] identity rejected \\(attempt), retrying")\n'
+    '                AnisetteConfigManager.shared.resetIdentity()\n'
+    '                try await Task.sleep(nanoseconds: 5_000_000_000)\n'
+    '            }\n'
+    '        }\n'
+    '        return try await self.signIn(appleID: appleID, password: password)\n'
+    '    }\n\n'
+    '    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {\n',
+)
+PY
+git diff --submodule=diff
+python3 scripts/ci/workflow.py build
+mv SideStore.ipa ../SideStore.ipa
+) || exit 1
+cd tmp
 unzip SideStore.ipa
 cd ..
 
